@@ -1,21 +1,39 @@
 import type { PluginAPI } from "@openclaw/types";
-import { TOOL_REWARD_MAP, MOOD_DECAY_AMOUNT, INACTIVE_THRESHOLD_MS } from "../../../shared/constants.js";
-import { PetEngine } from "../../../server/services/pet-engine.js";
-import { resolveUserId, setUserForSession } from "../../../server/services/session-map.js";
-import { broadcast } from "../../../server/services/ws-server.js";
+import { TOOL_REWARD_MAP } from "../../../shared/constants.js";
 
-const petEngine = new PetEngine();
+const BACKEND_URL = "http://localhost:3000";
+
+// sessionKey → userId mapping
+const sessionToUser = new Map<string, string>();
+
+function resolveUserId(sessionKey: string): string | undefined {
+  return sessionToUser.get(sessionKey);
+}
+
+async function postJSON(path: string, body: unknown): Promise<any> {
+  try {
+    const res = await fetch(`${BACKEND_URL}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return await res.json();
+  } catch (err) {
+    console.error("[pet-life] Backend call failed:", err);
+    return null;
+  }
+}
 
 export default function register(api: PluginAPI) {
   // Hook 1: Map sessionKey → userId from QQ metadata
   api.registerHook("message:received", async (event: any) => {
     const senderId = event.context?.metadata?.senderId;
     if (senderId && event.sessionKey) {
-      setUserForSession(event.sessionKey, senderId);
+      sessionToUser.set(event.sessionKey, senderId);
     }
   });
 
-  // Hook 2: Apply rewards after tool calls
+  // Hook 2: Apply rewards after tool calls → HTTP to Express → WebSocket to Electron
   api.registerHook("after_tool_call", async (event: any) => {
     const toolName = event.context?.toolName;
     const reward = TOOL_REWARD_MAP[toolName];
@@ -24,25 +42,7 @@ export default function register(api: PluginAPI) {
     const userId = resolveUserId(event.context?.sessionKey ?? "");
     if (!userId) return;
 
-    try {
-      const newState = petEngine.applyReward(userId, reward);
-      broadcast({
-        type: "pet.state_update",
-        data: newState,
-        timestamp: Date.now(),
-      });
-
-      // Check for stage up
-      if ((newState as any)._stageUpFrom) {
-        broadcast({
-          type: "pet.stage_up",
-          data: { from: (newState as any)._stageUpFrom, to: newState.stage },
-          timestamp: Date.now(),
-        });
-      }
-    } catch (err) {
-      console.error("PetEngine applyReward error:", err);
-    }
+    await postJSON(`/api/pet/${userId}/reward`, reward);
   });
 
   // Hook 3: Inject pet state into LLM system prompt
@@ -51,7 +51,8 @@ export default function register(api: PluginAPI) {
     if (!userId) return {};
 
     try {
-      const state = petEngine.getState(userId);
+      const res = await fetch(`${BACKEND_URL}/api/pet/${userId}`);
+      const state = await res.json();
       return {
         appendSystemContext:
           `[宠物状态] 心情: ${state.mood}/100, 经验: ${state.exp}, 阶段: ${state.stage}, 动作: ${state.currentAction}`,
@@ -60,19 +61,4 @@ export default function register(api: PluginAPI) {
       return {};
     }
   });
-
-  // Mood decay: check every hour for 4h-inactive users
-  setInterval(() => {
-    try {
-      const affected = petEngine.decayMoodForInactive(
-        INACTIVE_THRESHOLD_MS,
-        MOOD_DECAY_AMOUNT
-      );
-      if (affected > 0) {
-        console.log(`[pet-life] Mood decay: ${affected} pets`);
-      }
-    } catch (err) {
-      console.error("[pet-life] Decay error:", err);
-    }
-  }, 60 * 60 * 1000);
 }

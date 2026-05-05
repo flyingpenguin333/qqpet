@@ -1,10 +1,34 @@
 import type { PluginAPI } from "@openclaw/types";
 import { v4 as uuid } from "uuid";
 import { getDb } from "../../../server/services/db.js";
-import { resolveUserId } from "../../../server/services/session-map.js";
-import { broadcast } from "../../../server/services/ws-server.js";
+
+const BACKEND_URL = "http://localhost:3000";
+
+const sessionToUser = new Map<string, string>();
+
+function getUserId(toolId: string): string | undefined {
+  return sessionToUser.get(toolId);
+}
+
+async function postBroadcast(data: unknown): Promise<void> {
+  try {
+    await fetch(`${BACKEND_URL}/api/broadcast`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...data, timestamp: Date.now() }),
+    });
+  } catch {}
+}
 
 export default function register(api: PluginAPI) {
+  // Track session → user mapping
+  api.registerHook("message:received", async (event: any) => {
+    const senderId = event.context?.metadata?.senderId;
+    if (senderId && event.sessionKey) {
+      sessionToUser.set(event.sessionKey, senderId);
+    }
+  });
+
   api.registerTool({
     name: "task_add",
     description: "添加一个新任务到日程。可以从自然语言中解析出标题和截止时间。",
@@ -18,7 +42,9 @@ export default function register(api: PluginAPI) {
       required: ["title"],
     },
     async execute(_id: string, params: Record<string, any>) {
-      const userId = resolveUserId(_id);
+      const userId = getUserId(_id);
+      if (!userId) return { content: [{ type: "text", text: "无法识别用户" }] };
+
       const taskId = uuid();
       const db = getDb();
 
@@ -27,11 +53,7 @@ export default function register(api: PluginAPI) {
          VALUES (?, ?, ?, ?, ?, 'qq')`
       ).run(taskId, userId, params.title, params.description ?? null, params.deadline ?? null);
 
-      broadcast({
-        type: "task.update",
-        data: { action: "added", taskId, title: params.title },
-        timestamp: Date.now(),
-      });
+      await postBroadcast({ type: "task.update", data: { action: "added", taskId, title: params.title } });
 
       return {
         content: [{ type: "text", text: `已添加任务「${params.title}」${params.deadline ? "，截止时间已设置" : ""}` }],
@@ -50,26 +72,21 @@ export default function register(api: PluginAPI) {
       required: ["taskId"],
     },
     async execute(_id: string, params: Record<string, any>) {
-      const userId = resolveUserId(_id);
-      const db = getDb();
+      const userId = getUserId(_id);
+      if (!userId) return { content: [{ type: "text", text: "无法识别用户" }] };
 
+      const db = getDb();
       const task = db.prepare("SELECT * FROM tasks WHERE id = ? AND user_id = ?").get(params.taskId, userId) as any;
       if (!task) {
-        return {
-          content: [{ type: "text", text: "找不到这个任务，确认一下 ID？" }],
-        };
+        return { content: [{ type: "text", text: "找不到这个任务，确认一下 ID？" }] };
       }
 
       db.prepare("UPDATE tasks SET completed_at = ? WHERE id = ?").run(Date.now(), params.taskId);
 
-      broadcast({
-        type: "task.update",
-        data: { action: "completed", taskId: params.taskId },
-        timestamp: Date.now(),
-      });
+      await postBroadcast({ type: "task.update", data: { action: "completed", taskId: params.taskId } });
 
       return {
-        content: [{ type: "text", text: `完成了「${task.title}」！虾虾为你开心 🎉` }],
+        content: [{ type: "text", text: `完成了「${task.title}」！鹅鹅为你开心 🎉` }],
       };
     },
   });
@@ -84,17 +101,16 @@ export default function register(api: PluginAPI) {
       },
     },
     async execute(_id: string, params: Record<string, any>) {
-      const userId = resolveUserId(_id);
-      const db = getDb();
+      const userId = getUserId(_id);
+      if (!userId) return { content: [{ type: "text", text: "无法识别用户" }] };
 
+      const db = getDb();
       const tasks = params.includeCompleted
         ? db.prepare("SELECT * FROM tasks WHERE user_id = ? ORDER BY deadline ASC, created_at DESC").all(userId)
         : db.prepare("SELECT * FROM tasks WHERE user_id = ? AND completed_at IS NULL ORDER BY deadline ASC, created_at DESC").all(userId);
 
       if (tasks.length === 0) {
-        return {
-          content: [{ type: "text", text: "目前没有待办任务，添加一个吧！" }],
-        };
+        return { content: [{ type: "text", text: "目前没有待办任务，添加一个吧！" }] };
       }
 
       const list = (tasks as any[]).map((t, i) => {
@@ -103,9 +119,7 @@ export default function register(api: PluginAPI) {
         return `${i + 1}. ${t.title}${deadline}${done}`;
       }).join("\n");
 
-      return {
-        content: [{ type: "text", text: `你的任务：\n${list}` }],
-      };
+      return { content: [{ type: "text", text: `你的任务：\n${list}` }] };
     },
   });
 }
